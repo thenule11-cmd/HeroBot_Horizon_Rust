@@ -1,8 +1,10 @@
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, DrawContext, Flow, GuiVertex, Hooks, KeyRegistration,
-    Registrar, RegistrationContext, RenderGuiPostEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent,
-    ScreenRenderPreEvent, SubmitCustomGeometryEvent, WorldDepth, WorldLine,
+    self, ClientHost, ClientTickPostEvent, Command, CommandArgumentValue, CommandSource,
+    DrawContext, FakePlayerPresence, Flow, GuiVertex, Hooks, KeyRegistration,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RenderGuiPostEvent,
+    RunModCommandEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent, ScreenRenderPreEvent, ServerHost,
+    ServerTickEvent, SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine,
 };
 use std::f32::consts::FRAC_PI_2;
 use std::sync::{Mutex, MutexGuard};
@@ -26,6 +28,7 @@ const DARK: u32 = 0xFF1A_1506;
 struct State {
     cfg: config::HeroBotConfig,
     roster: bot::BotRegistry,
+    server: bot::ServerBotManager,
     tick_counter: u64,
     loaded: bool,
     dirty: bool,
@@ -42,6 +45,7 @@ impl Default for State {
         Self {
             cfg: config::HeroBotConfig::default(),
             roster: bot::BotRegistry::default(),
+            server: bot::ServerBotManager::default(),
             tick_counter: 0,
             loaded: false,
             dirty: false,
@@ -49,7 +53,7 @@ impl Default for State {
             binding_menu: false,
             new_menu_key: None,
             dragging: None,
-            status_note: "Note: Server-side fake players require Horizon server bot hooks.".to_string(),
+            status_note: "Commands ready: /playerspawn <name> | /player <name> <action>".to_string(),
             last_player_pos: [0.0, 64.0, 0.0],
         }
     }
@@ -219,6 +223,411 @@ impl Hooks for Mod {
         );
     }
 
+    fn register_commands(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut RegisterCommandsEvent<'_>,
+    ) {
+        event.commands.extend([
+            Command::new("playerspawn <name:word>"),
+            Command::new("playerspawn <name:word> at <pos:vec3>"),
+            Command::new("player list"),
+            Command::new("player <name:word> stop"),
+            Command::new("player <name:word> attack"),
+            Command::new("player <name:word> use"),
+            Command::new("player <name:word> jump"),
+            Command::new("player <name:word> sprint"),
+            Command::new("player <name:word> sneak"),
+            Command::new("player <name:word> move forward"),
+            Command::new("player <name:word> move backward"),
+            Command::new("player <name:word> move left"),
+            Command::new("player <name:word> move right"),
+            Command::new("player <name:word> look <rot:rotation>"),
+            Command::new("player <name:word> ping <ms:integer(0,1000)>"),
+            Command::new("player <name:word> kill"),
+            Command::new("player <name:word> disconnect"),
+        ]);
+    }
+
+    fn run_mod_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut RunModCommandEvent<'_>,
+    ) -> Flow {
+        let root = event.command.literals.first().map(String::as_str);
+        if !matches!(root, Some("playerspawn" | "player")) {
+            return Flow::Continue;
+        }
+
+        let requester = match event.source {
+            CommandSource::Player { player, .. } => Some(*player),
+            _ => None,
+        };
+        let dim_id = match requester {
+            Some(p) => p
+                .dimension(host)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "minecraft:overworld".to_string()),
+            None => "minecraft:overworld".to_string(),
+        };
+
+        if root == Some("playerspawn") {
+            let Some(CommandArgumentValue::String(name)) = event.command.argument("name") else {
+                let _ = host.mod_command_fail(Text::literal("Usage: /playerspawn <name> [at <x y z>]"));
+                return Flow::Cancel;
+            };
+            if !bot::valid_bot_name(name) {
+                let _ = host.mod_command_fail(Text::literal("Bot name must be 1-16 chars (letters, digits, _)."));
+                return Flow::Cancel;
+            }
+            let pos = match event.command.argument("pos") {
+                Some(CommandArgumentValue::Vec3(v)) => *v,
+                _ => event.command.position,
+            };
+            let [yaw, pitch] = event.command.rotation;
+            let mut s = self.state();
+            if !s.cfg.allow_spawning_offline_players {
+                drop(s);
+                let _ = host.mod_command_fail(Text::literal("HeRoBot: Offline player spawning is disabled (toggle in F9)."));
+                return Flow::Cancel;
+            }
+            s.server.pending_cmds.push_back(bot::ServerBotCmd::Spawn {
+                name: name.clone(),
+                dim_id,
+                pos,
+                yaw,
+                pitch,
+                requester,
+            });
+            drop(s);
+            let _ = host.commands().feedback(Text::literal(format!(
+                "HeRoBot: spawning '{}' at ({:.1}, {:.1}, {:.1})...",
+                name, pos[0], pos[1], pos[2]
+            )));
+            return Flow::Cancel;
+        }
+
+        // /player ...
+        let sub = event.command.literals.get(1).map(String::as_str);
+        if sub == Some("list") {
+            let s = self.state();
+            let msg = if s.server.live.is_empty() {
+                "HeRoBot: no active server bots.".to_string()
+            } else {
+                let names: Vec<String> = s
+                    .server
+                    .live
+                    .iter()
+                    .map(|b| format!("{} ({}ms)", b.name, b.ping_ms))
+                    .collect();
+                format!("HeRoBot active bots ({}): {}", names.len(), names.join(", "))
+            };
+            drop(s);
+            let _ = host.commands().feedback(Text::literal(msg));
+            return Flow::Cancel;
+        }
+
+        let Some(CommandArgumentValue::String(name)) = event.command.argument("name") else {
+            let _ = host.mod_command_fail(Text::literal("Usage: /player <name> <action>"));
+            return Flow::Cancel;
+        };
+
+        let mut s = self.state();
+        let reply = match sub {
+            Some("stop") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::Stop { name: name.clone() });
+                format!("HeRoBot: stopped '{}'.", name)
+            }
+            Some("attack") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::EnqueueAction {
+                    name: name.clone(),
+                    action: bot::BotAction::Attack,
+                });
+                format!("HeRoBot: queued attack for '{}'.", name)
+            }
+            Some("use") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::EnqueueAction {
+                    name: name.clone(),
+                    action: bot::BotAction::Use,
+                });
+                format!("HeRoBot: queued use for '{}'.", name)
+            }
+            Some("jump") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bot::BotFlag::Jump,
+                });
+                format!("HeRoBot: toggled jump for '{}'.", name)
+            }
+            Some("sprint") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bot::BotFlag::Sprint,
+                });
+                format!("HeRoBot: toggled sprint for '{}'.", name)
+            }
+            Some("sneak") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bot::BotFlag::Sneak,
+                });
+                format!("HeRoBot: toggled sneak for '{}'.", name)
+            }
+            Some("move") => {
+                let dir = event.command.literals.get(2).map(String::as_str);
+                let (fwd, strf) = match dir {
+                    Some("forward") => (1.0, 0.0),
+                    Some("backward") => (-1.0, 0.0),
+                    Some("left") => (0.0, 1.0),
+                    Some("right") => (0.0, -1.0),
+                    _ => (0.0, 0.0),
+                };
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::SetMove {
+                    name: name.clone(),
+                    forward: fwd,
+                    strafe: strf,
+                });
+                format!("HeRoBot: '{}' moving {}.", name, dir.unwrap_or("stop"))
+            }
+            Some("look") => {
+                let Some(CommandArgumentValue::Rotation(rot)) = event.command.argument("rot") else {
+                    drop(s);
+                    let _ = host.mod_command_fail(Text::literal("Usage: /player <name> look <yaw> <pitch>"));
+                    return Flow::Cancel;
+                };
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::Look {
+                    name: name.clone(),
+                    yaw: rot[0],
+                    pitch: rot[1],
+                });
+                format!("HeRoBot: '{}' facing yaw={:.1}, pitch={:.1}.", name, rot[0], rot[1])
+            }
+            Some("ping") => {
+                let Some(CommandArgumentValue::Integer(ms)) = event.command.argument("ms") else {
+                    drop(s);
+                    let _ = host.mod_command_fail(Text::literal("Usage: /player <name> ping <0-1000>"));
+                    return Flow::Cancel;
+                };
+                let clamped = (*ms).clamp(0, 1000) as u32;
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::SetPing {
+                    name: name.clone(),
+                    ping_ms: clamped,
+                });
+                format!("HeRoBot: set '{}' ping to {} ms.", name, clamped)
+            }
+            Some("kill") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::Remove {
+                    name: name.clone(),
+                    kick: false,
+                    requester,
+                });
+                format!("HeRoBot: removing '{}'.", name)
+            }
+            Some("disconnect") => {
+                s.server.pending_cmds.push_back(bot::ServerBotCmd::Remove {
+                    name: name.clone(),
+                    kick: true,
+                    requester,
+                });
+                format!("HeRoBot: disconnecting '{}'.", name)
+            }
+            _ => {
+                drop(s);
+                let _ = host.mod_command_fail(Text::literal("Unknown /player action."));
+                return Flow::Cancel;
+            }
+        };
+        drop(s);
+        let _ = host.commands().feedback(Text::literal(reply));
+        Flow::Cancel
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent<'_>) {
+        // Drain queued command mutations safely outside run_mod_command
+        let (cmds, step_now, now_tick, cfg_snap) = {
+            let mut s = self.state();
+            let cmds: Vec<bot::ServerBotCmd> = s.server.pending_cmds.drain(..).collect();
+            let step_now = s.server.should_step_now();
+            (cmds, step_now, s.server.server_tick_count, s.cfg.clone())
+        };
+
+        for cmd in cmds {
+            match cmd {
+                bot::ServerBotCmd::Spawn {
+                    name,
+                    dim_id,
+                    pos,
+                    yaw,
+                    pitch,
+                    requester,
+                } => {
+                    let Some(level) = host.level(&dim_id) else {
+                        let msg = format!("HeRoBot: dimension '{}' is not loaded.", dim_id);
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg.clone()));
+                        }
+                        self.state().status_note = msg;
+                        continue;
+                    };
+                    let uuid = bot::bot_uuid_from_name(&name);
+                    let Some(handle) = host.fake_player(level, uuid, &name) else {
+                        let msg = "HeRoBot: Open to LAN or use a server to spawn live fake players.".to_string();
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg.clone()));
+                        }
+                        self.state().status_note = msg;
+                        continue;
+                    };
+                    let _ = handle.entity().teleport_to(host, pos, Some([yaw, pitch]));
+                    let mut presence = FakePlayerPresence::default();
+                    presence.chunk_tickets = true;
+                    presence.natural_spawning = true;
+                    presence.despawn_protection = true;
+                    presence.spawners = true;
+                    let _ = handle.set_fake_presence(host, presence);
+
+                    let mut s = self.state();
+                    s.server.remove_entry(&name);
+                    s.server.live.push(bot::LiveServerBot {
+                        name: name.clone(),
+                        uuid,
+                        handle,
+                        dim_id,
+                        pos,
+                        velocity: None,
+                        forward: 0.0,
+                        strafe: 0.0,
+                        jump: false,
+                        sprint: false,
+                        sneak: false,
+                        yaw,
+                        pitch,
+                        ping_ms: cfg_snap.simulated_ping_ms.round() as u32,
+                        queue: std::collections::VecDeque::new(),
+                    });
+                    s.status_note = format!("Spawned live bot '{}' ({} active)", name, s.server.live.len());
+                    drop(s);
+                    if let Some(p) = requester {
+                        let _ = p.tell(
+                            host,
+                            Text::literal(format!("HeRoBot: '{}' spawned at ({:.1}, {:.1}, {:.1}).", name, pos[0], pos[1], pos[2])),
+                        );
+                    }
+                }
+                bot::ServerBotCmd::Remove { name, kick, requester } => {
+                    let removed = self.state().server.remove_entry(&name);
+                    if let Some(b) = removed {
+                        if kick {
+                            let _ = b.handle.disconnect(host, Text::literal("Disconnected by HeRoBot"));
+                        } else {
+                            let _ = b.handle.remove_fake(host);
+                        }
+                        let msg = format!("HeRoBot: '{}' removed.", name);
+                        self.state().status_note = msg.clone();
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg));
+                        }
+                    } else if let Some(p) = requester {
+                        let _ = p.tell(host, Text::literal(format!("HeRoBot: bot '{}' not found.", name)));
+                    }
+                }
+                bot::ServerBotCmd::SetMove { name, forward, strafe } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        b.forward = forward;
+                        b.strafe = strafe;
+                    }
+                }
+                bot::ServerBotCmd::ToggleFlag { name, flag } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        match flag {
+                            bot::BotFlag::Jump => b.jump = !b.jump,
+                            bot::BotFlag::Sprint => b.sprint = !b.sprint,
+                            bot::BotFlag::Sneak => b.sneak = !b.sneak,
+                        }
+                    }
+                }
+                bot::ServerBotCmd::Stop { name } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        b.forward = 0.0;
+                        b.strafe = 0.0;
+                        b.jump = false;
+                        b.sprint = false;
+                        b.sneak = false;
+                        b.queue.clear();
+                    }
+                }
+                bot::ServerBotCmd::Look { name, yaw, pitch } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        b.yaw = yaw;
+                        b.pitch = pitch;
+                    }
+                }
+                bot::ServerBotCmd::SetPing { name, ping_ms } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        b.ping_ms = ping_ms;
+                    }
+                }
+                bot::ServerBotCmd::EnqueueAction { name, action } => {
+                    if let Some(b) = self.state().server.find_mut(&name) {
+                        let delayed = match action {
+                            bot::BotAction::Attack => cfg_snap.bot_lag_attacks,
+                            bot::BotAction::Use => cfg_snap.bot_lag_uses,
+                            _ => false,
+                        };
+                        let delay_ticks = if delayed {
+                            (b.ping_ms as f64 / cfg_snap.bot_ping_to_ticks.max(1.0)).round() as u64
+                        } else {
+                            0
+                        };
+                        b.queue.push_back(bot::PendingAction {
+                            execute_at_tick: now_tick.saturating_add(delay_ticks),
+                            action,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !step_now {
+            return;
+        }
+
+        // Advance live bots at ~20 Hz using Horizon's real `apply_move`
+        let snapshots: Vec<(String, PlayerRef, mod_api::PlayerInput)> = {
+            let mut s = self.state();
+            for b in &mut s.server.live {
+                while let Some(front) = b.queue.front() {
+                    if front.execute_at_tick > now_tick {
+                        break;
+                    }
+                    b.queue.pop_front();
+                }
+            }
+            s.server
+                .live
+                .iter()
+                .map(|b| (b.name.clone(), b.handle, b.to_input()))
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(snapshots.len());
+        for (name, handle, input) in snapshots {
+            let mv = handle.apply_move(host, input);
+            results.push((name, mv));
+        }
+
+        let mut s = self.state();
+        for (name, mv) in results {
+            if let Some(sim) = mv {
+                if let Some(b) = s.server.find_mut(&name) {
+                    b.pos = sim.position;
+                    b.velocity = Some(sim.velocity);
+                    b.sprint = sim.sprinting;
+                }
+            }
+        }
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         let instance_dir = host.instance_dir().to_path_buf();
         let cfg_path = instance_dir.join("config").join("herobot.txt");
@@ -262,9 +671,10 @@ impl Hooks for Mod {
         if !s.cfg.enabled || !s.cfg.show_hud_badge || host.mod_screen() == Some(ID) {
             return;
         }
+        let total = s.server.live.len() + s.roster.bots.len();
         let label = format!(
             "HeRoBot · {} bots · {}t delay",
-            s.roster.bots.len(),
+            total,
             s.cfg.ping_delay_ticks()
         );
         drop(s);
@@ -308,7 +718,7 @@ impl Hooks for Mod {
         draw_outline(&mut *event.draw, [px, py, pw, ph], 12.0, ACCENT);
         event.draw.text("HeRoBot", [px + 18.0, py + 18.0], WHITE, false);
         event.draw.text(
-            "Bot Player Parity · Ping Queue · Horizon Port (inspired by HerobaneNair)",
+            "Real /playerspawn & /player commands · Ping Queue · Horizon 26.4.1",
             [px + 18.0, py + 34.0],
             MUTED,
             false,
@@ -410,7 +820,16 @@ impl Hooks for Mod {
                     }
                     Hit::ClearBots => {
                         s.roster.clear();
-                        s.status_note = "Cleared all preview ghost bots.".to_string();
+                        let live_names: Vec<String> =
+                            s.server.live.iter().map(|b| b.name.clone()).collect();
+                        for name in live_names {
+                            s.server.pending_cmds.push_back(bot::ServerBotCmd::Remove {
+                                name,
+                                kick: false,
+                                requester: None,
+                            });
+                        }
+                        s.status_note = "Cleared all preview & queued server bots.".to_string();
                     }
                     Hit::RebindMenu => s.binding_menu = !s.binding_menu,
                 }
@@ -470,16 +889,15 @@ impl Hooks for Mod {
 
     fn submit_custom_geometry(&self, _host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let s = self.state();
-        if !s.cfg.enabled || !s.cfg.debug_bot_vectors || s.roster.bots.is_empty() {
+        if !s.cfg.enabled || !s.cfg.debug_bot_vectors {
             return;
         }
         let mut lines = Vec::new();
         let d = WorldDepth::Tested;
-        for b in &s.roster.bots {
-            let [bx, by, bz] = b.pos;
+        let mut draw_box = |bx: f64, by: f64, bz: f64, yaw_deg: f32| {
             let (r, h) = (0.3, 1.8);
             let p = |x: f64, y: f64, z: f64| [bx + x, by + y, bz + z];
-            let edges = [
+            for (a, b_pt) in [
                 (p(-r, 0.0, -r), p(r, 0.0, -r)),
                 (p(r, 0.0, -r), p(r, 0.0, r)),
                 (p(r, 0.0, r), p(-r, 0.0, r)),
@@ -492,14 +910,22 @@ impl Hooks for Mod {
                 (p(r, 0.0, -r), p(r, h, -r)),
                 (p(r, 0.0, r), p(r, h, r)),
                 (p(-r, 0.0, r), p(-r, h, r)),
-            ];
-            for (a, b_pt) in edges {
+            ] {
                 lines.push(WorldLine::new(a, b_pt, ACCENT, 1.6, d));
             }
-            let rad = (b.yaw_deg as f64).to_radians();
+            let rad = (yaw_deg as f64).to_radians();
             let eye = p(0.0, 1.62, 0.0);
             let look = p(rad.sin() * 1.1, 1.62, rad.cos() * 1.1);
             lines.push(WorldLine::new(eye, look, CYBORG_RED, 2.2, d));
+        };
+        for b in &s.roster.bots {
+            draw_box(b.pos[0], b.pos[1], b.pos[2], b.yaw_deg);
+        }
+        for b in &s.server.live {
+            draw_box(b.pos[0], b.pos[1], b.pos[2], b.yaw);
+        }
+        if lines.is_empty() {
+            return;
         }
         let usage = event.draw.usage();
         lines.truncate(usage.line_capacity.saturating_sub(usage.lines) as usize);

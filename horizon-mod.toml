@@ -7,7 +7,7 @@ license = "ARR-inspired-clean-room"
 homepage = "https://github.com/HerobaneNair/HeRoBot"
 issues = "https://github.com/HerobaneNair/HeRoBot/issues"
 api = "0.2"
-side = "client"
+side = "both"
 capabilities = ["registries"]
 
 [native]
